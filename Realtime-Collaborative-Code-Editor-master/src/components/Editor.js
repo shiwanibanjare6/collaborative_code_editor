@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useImperativeHandle } from "react";
 import { language, cmtheme } from "../../src/atoms";
 import { useRecoilValue } from "recoil";
-import ACTIONS from "../actions/Actions";
+import { diff } from "../collab/textOps";
 
 // CODE MIRROR
 import Codemirror from "codemirror";
@@ -107,45 +107,60 @@ import "codemirror/addon/search/jump-to-line.js";
 import "codemirror/addon/dialog/dialog.js";
 import "codemirror/addon/dialog/dialog.css";
 
-const Editor = React.forwardRef(({ socketRef, roomId, onCodeChange }, ref) => {
+const Editor = React.forwardRef(({ onCodeChange }, ref) => {
   const editorRef = useRef(null);
   const lang = useRecoilValue(language);
   const editorTheme = useRecoilValue(cmtheme);
 
   useImperativeHandle(ref, () => ({
+    getCode: () => (editorRef.current ? editorRef.current.getValue() : ""),
+
+    // Apply text coming from the server. Only the changed ranges are replaced,
+    // so CodeMirror keeps everyone's cursor and selection in place.
+    applyRemoteCode: (newCode) => {
+      const cm = editorRef.current;
+      if (!cm) return;
+      const changes = diff(cm.getValue(), newCode);
+      cm.operation(() => {
+        // right to left, so earlier positions stay valid
+        for (let i = changes.length - 1; i >= 0; i--) {
+          const { from, to, text } = changes[i];
+          cm.replaceRange(text, cm.posFromIndex(from), cm.posFromIndex(to), "remote");
+        }
+      });
+    },
+
+    // Replace the whole document as a local edit (e.g. file upload)
     setCode: (code) => {
-      editorRef.current.setValue(code);
+      const cm = editorRef.current;
+      if (!cm) return;
+      cm.replaceRange(code, cm.posFromIndex(0), cm.posFromIndex(cm.getValue().length), "upload");
     },
   }));
 
-
   useEffect(() => {
-    async function init() {
-      editorRef.current = Codemirror.fromTextArea(
-        document.getElementById("realtimeEditor"),
-        {
-          mode: { name: lang },
-          theme: editorTheme,
-          autoCloseTags: true,
-          autoCloseBrackets: true,
-          lineNumbers: true,
-        }
-      );
+    editorRef.current = Codemirror.fromTextArea(
+      document.getElementById("realtimeEditor"),
+      {
+        mode: { name: lang },
+        theme: editorTheme,
+        autoCloseTags: true,
+        autoCloseBrackets: true,
+        lineNumbers: true,
+      }
+    );
 
-      editorRef.current.on("change", (instance, changes) => {
-        const { origin } = changes;
-        const code = instance.getValue();
-        console.log("main:editor: ", code);
-        onCodeChange(code);
-        if (origin !== "setValue") {
-          socketRef.current.emit(ACTIONS.CODE_CHANGE, {
-            roomId,
-            code,
-          });
-        }
-      });
-    }
-    init();
+    editorRef.current.on("change", (instance, { origin }) => {
+      // origin === "remote" means the change came from another user
+      onCodeChange(instance.getValue(), origin);
+    });
+
+    return () => {
+      editorRef.current.toTextArea();
+      editorRef.current = null;
+    };
+    // create the editor once per language; theme changes are handled below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lang]);
 
   useEffect(() => {
@@ -153,20 +168,6 @@ const Editor = React.forwardRef(({ socketRef, roomId, onCodeChange }, ref) => {
       editorRef.current.setOption("theme", editorTheme);
     }
   }, [editorTheme]);
-
-  useEffect(() => {
-    if (socketRef.current) {
-      socketRef.current.on(ACTIONS.CODE_CHANGE, ({ code }) => {
-        if (code !== null) {
-          editorRef.current.setValue(code);
-        }
-      });
-    }
-
-    return () => {
-      socketRef.current.off(ACTIONS.CODE_CHANGE);
-    };
-  }, [socketRef.current]);
 
   return <textarea id="realtimeEditor"></textarea>;
 });

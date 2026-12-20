@@ -13,6 +13,9 @@ Users can create a room, share the room ID, and work on the same code editor. Ch
 * Different editor themes
 * Copy Room ID
 * Leave a room
+* Conflict handling for concurrent edits (versioned edits + rebasing)
+* Late joiners and reconnecting users get the latest document from the server
+* Upload a file into the editor (append or replace)
 
 ## Tech Stack
 
@@ -21,7 +24,8 @@ Users can create a room, share the room ID, and work on the same code editor. Ch
 * Express.js
 * Socket.io
 * CodeMirror
-* React-Toastify
+* React Hot Toast
+* Recoil
 
 ## How It Works
 
@@ -42,6 +46,38 @@ User 2
 ```
 
 This allows users in the same room to see code changes in real time.
+
+### Conflict handling (concurrent edits)
+
+The server keeps the official copy of each room's code and a **version number**.
+
+1. Every edit is sent as a small list of changes (`{from, to, text}`) plus the
+   version it was made on and an edit id (`clientId:sequenceNumber`).
+2. If the version is still the latest, the server applies it, bumps the version,
+   sends an **ack** to the author and broadcasts the change to the rest of the room.
+3. If another user's edit got in first, the server **rejects** it. The client has
+   already received that other edit, so it **rebases** its own unsent changes on
+   top of it (shifts positions, never deletes the other user's new text) and sends
+   again.
+4. Each client has at most one edit in flight; anything typed while waiting is
+   batched into the next send.
+
+Because the server applies edits one at a time in a fixed order, every user ends
+up with exactly the same document. Remote edits are applied as ranges, so your
+cursor stays where it was.
+
+Code: `src/collab/textOps.js` (diff / apply / rebase), `src/collab/CollabClient.js`
+(client protocol), `server.js` (room state, versions, ack / reject).
+
+### Testing the sync logic
+
+```bash
+npm run test:collab
+```
+
+Starts the server, connects 6 simulated users in 2 rooms, makes them edit at
+random positions at the same time (plus one dropped connection), and checks that
+everyone converges to the same text, no typed text is lost, and rooms stay isolated.
 
 ## Running Locally
 
@@ -98,6 +134,6 @@ http://localhost:3000
 
 * Voice and video chat
 * Code execution
-* File upload
 * User authentication
+* Persist room documents in Redis / a database (currently in memory)
 
