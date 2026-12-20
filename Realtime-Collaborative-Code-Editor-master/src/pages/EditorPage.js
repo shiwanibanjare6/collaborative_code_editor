@@ -7,6 +7,7 @@ import { language, cmtheme } from "../../src/atoms";
 import { useRecoilState } from "recoil";
 import ACTIONS from "../actions/Actions";
 import { initSocket } from "../socket";
+import CollabClient from "../collab/CollabClient";
 import {
   useLocation,
   useNavigate,
@@ -22,6 +23,7 @@ const EditorPage = () => {
 
   const socketRef = useRef(null);
   const codeRef = useRef(null);
+  const collabRef = useRef(null);
   const location = useLocation();
   const { roomId } = useParams();
   const reactNavigator = useNavigate();
@@ -32,10 +34,27 @@ const EditorPage = () => {
   const editorInstanceRef = useRef(null);
 
   useEffect(() => {
+    if (!location.state) return; // will be redirected to "/"
+    let cancelled = false;
+
     const init = async () => {
-      socketRef.current = await initSocket();
-      socketRef.current.on("connect_error", (err) => handleErrors(err));
-      socketRef.current.on("connect_failed", (err) => handleErrors(err));
+      const socket = await initSocket();
+      if (cancelled) {
+        socket.disconnect();
+        return;
+      }
+      socketRef.current = socket;
+
+      // Versioned sync + conflict handling lives in CollabClient
+      collabRef.current = new CollabClient({
+        socket,
+        roomId,
+        getText: () => editorInstanceRef.current?.getCode() ?? "",
+        setText: (text) => editorInstanceRef.current?.applyRemoteCode(text),
+      });
+
+      socket.on("connect_error", (err) => handleErrors(err));
+      socket.on("connect_failed", (err) => handleErrors(err));
 
       function handleErrors(e) {
         console.log("socket error", e);
@@ -43,29 +62,28 @@ const EditorPage = () => {
         reactNavigator("/");
       }
 
-      socketRef.current.emit(ACTIONS.JOIN, {
-        roomId,
-        username: location.state?.username,
-      });
+      // (re)join the room on every connect, so a dropped connection
+      // re-syncs automatically instead of silently going out of sync
+      const joinRoom = () => {
+        collabRef.current.onReconnect();
+        socket.emit(
+          ACTIONS.JOIN,
+          collabRef.current.joinPayload(location.state?.username)
+        );
+      };
+      socket.on("connect", joinRoom);
+      if (socket.connected) joinRoom();
 
       // Listening for joined event
-      socketRef.current.on(
-        ACTIONS.JOINED,
-        ({ clients, username, socketId }) => {
-          if (username !== location.state?.username) {
-            toast.success(`${username} joined the room.`);
-            console.log(`${username} joined`);
-          }
-          setClients(clients);
-          socketRef.current.emit(ACTIONS.SYNC_CODE, {
-            code: codeRef.current,
-            socketId,
-          });
+      socket.on(ACTIONS.JOINED, ({ clients, username }) => {
+        if (username !== location.state?.username) {
+          toast.success(`${username} joined the room.`);
         }
-      );
+        setClients(clients);
+      });
 
       // Listening for disconnected
-      socketRef.current.on(ACTIONS.DISCONNECTED, ({ socketId, username }) => {
+      socket.on(ACTIONS.DISCONNECTED, ({ socketId, username }) => {
         toast.success(`${username} left the room.`);
         setClients((prev) => {
           return prev.filter((client) => client.socketId !== socketId);
@@ -74,10 +92,16 @@ const EditorPage = () => {
     };
     init();
     return () => {
-      socketRef.current.off(ACTIONS.JOINED);
-      socketRef.current.off(ACTIONS.DISCONNECTED);
-      socketRef.current.disconnect();
+      cancelled = true;
+      collabRef.current?.detach();
+      if (socketRef.current) {
+        socketRef.current.off(ACTIONS.JOINED);
+        socketRef.current.off(ACTIONS.DISCONNECTED);
+        socketRef.current.disconnect();
+      }
     };
+    // one socket connection per page visit
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function copyRoomId() {
@@ -99,7 +123,6 @@ const EditorPage = () => {
   }
 
   function handleFileUpload(event) {
-    console.log("hello");
     const file = event.target.files[0];
     if (file) {
       const reader = new FileReader();
@@ -117,13 +140,10 @@ const EditorPage = () => {
     }
   };
 
+  // goes through the editor as a normal local edit, so it is synced
+  // (and conflict-checked) exactly like typing
   const updateEditorCode = (newCode) => {
     editorInstanceRef.current?.setCode(newCode);
-    codeRef.current = newCode;
-    socketRef.current.emit(ACTIONS.CODE_CHANGE, {
-      roomId,
-      code: newCode,
-    });
   };
 
   const handleAppendCode = () => {
@@ -298,11 +318,11 @@ const EditorPage = () => {
       <div className="editorWrap">
         <Editor
           ref={editorInstanceRef}
-          socketRef={socketRef}
-          roomId={roomId}
-          onCodeChange={(code) => {
-            console.log("on code change" + code);
+          onCodeChange={(code, origin) => {
             codeRef.current = code;
+            if (origin !== "remote") {
+              collabRef.current?.onLocalChange();
+            }
           }}
         />
       </div>
